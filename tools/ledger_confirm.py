@@ -71,19 +71,23 @@ def _manifest_max_rows_token(manifest: dict[str, Any] | None) -> int:
     return 0
 
 
-def _bench_perturbation_check(bench: dict[str, Any], max_perturbation: float) -> tuple[bool, float]:
-    """Check internal baseline instability / high CV in standalone bench output."""
-    worst = 0.0
+from trace_audit import audit_bench_report
+
+
+def _bench_perturbation_check(bench: dict[str, Any], max_perturbation: float) -> tuple[bool, float, list[str]]:
+    """Check measurement stability via CV, block medians, and trace_audit telemetry."""
+    audit = audit_bench_report(bench, max_perturbation=max_perturbation)
+    tags = sorted({t for s in audit.get("scenarios", []) for t in s.get("tags", [])})
+    worst = float(audit.get("max_scenario_perturbation_pct", 0.0))
     for sc in bench.get("scenarios", []):
         stats = sc.get("graph", {}).get("stats", {})
         p50 = float(stats.get("p50", 0.0))
         bm = [float(x) for x in stats.get("block_medians", [])]
         if p50 > 0.0 and len(bm) >= 2:
-            drift = abs(bm[-1] - bm[0]) / p50
-            worst = max(worst, drift)
-        cv = float(stats.get("cv", 0.0))
-        worst = max(worst, cv)
-    return worst <= max_perturbation, round(worst, 4)
+            worst = max(worst, abs(bm[-1] - bm[0]) / p50)
+        worst = max(worst, float(stats.get("cv", 0.0)))
+    ok = audit.get("admissible", True) and worst <= max_perturbation
+    return ok, round(worst, 4), tags
 
 
 def record_entry(
@@ -117,7 +121,7 @@ def record_entry(
     total_delta_us = round(cand_total - base_total, 3)
     total_delta_pct = round(total_delta_us / max(base_total, 1e-9), 4)
 
-    healthy, worst_instability = _bench_perturbation_check(cand_bench, max_perturbation)
+    healthy, worst_instability, audit_tags = _bench_perturbation_check(cand_bench, max_perturbation)
     failure_reason = None
     if not healthy:
         failure_reason = f"PERTURBED_MEASUREMENT ({worst_instability:.3f} > {max_perturbation:.3f})"
@@ -140,6 +144,7 @@ def record_entry(
         "base_manifest_sha256": str(base_bench.get("manifest_sha256", ""))[:16],
         "ops_touched": sorted(delta.get("ops", {}).keys()),
         "edit_kinds": [e.get("kind") for e in delta.get("edits", [])],
+        "audit_tags": audit_tags,
         "base_cost_us": round(base_total, 3),
         "cand_cost_us": round(cand_total, 3),
         "total_delta_us": total_delta_us,
@@ -229,20 +234,26 @@ def evaluate_confirm(
 
     pruned_deltas: dict[str, dict[str, Any]] = {}
     pruning_actions: list[dict[str, Any]] = []
-    if global_antagonism or antagonistic_progs:
-        # Collect passes carrying `schedule_lane` edits (prime candidates for cross-stream contention).
-        lane_pids = [
-            pid for pid in pass_ids if any(e.get("kind") == "schedule_lane" for e in deltas_by_id[pid].get("edits", []))
-        ]
+    lane_pids = [
+        pid for pid in pass_ids if any(e.get("kind") == "schedule_lane" for e in deltas_by_id[pid].get("edits", []))
+    ]
+    # Also detect any schedule_lane pass with its own per-program regression masked by giant wins.
+    any_masked_lane_regression = any(
+        entries_by_id[pid].get("program_deltas_us", {}).get(p, 0.0) > 0.0
+        for pid in lane_pids
+        for edit in deltas_by_id[pid].get("edits", [])
+        if edit.get("kind") == "schedule_lane"
+        for p in (edit.get("programs") or common_progs)
+    )
+    if global_antagonism or antagonistic_progs or any_masked_lane_regression:
         for pid in pass_ids:
             d = copy.deepcopy(deltas_by_id[pid])
             ent = entries_by_id[pid]
             p_deltas = ent.get("program_deltas_us", {})
-            bad_for_pass = [p for p in antagonistic_progs if p_deltas.get(p, 0.0) >= 0.0]
+            bad_for_pass = [p for p in common_progs if p_deltas.get(p, 0.0) > 0.0]
             if pid in lane_pids:
                 for p in antagonistic_progs:
                     if p not in bad_for_pass:
-                        # Drop `p` from the weakest schedule_lane contributor when combo regresses on `p`.
                         if measured_saving_by_prog.get(p, 0.0) < 0.0 or len(lane_pids) == 1:
                             bad_for_pass.append(p)
                         else:

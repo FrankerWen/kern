@@ -418,7 +418,7 @@ def analyze_skew_traces(
 def tag_mad_outliers(samples: list[float]) -> dict[str, Any]:
     """Identify MAD spikes (`x/median > 2` and mod-z > 3.5) without dropping data."""
     if not samples:
-        return {"raw_p50_us": 0.0, "clean_p50_us": 0.0, "outlier_indices": [], "tags": []}
+        return {"raw_p50_us": 0.0, "clean_p50_us": 0.0, "mad_us": 0.0, "outlier_indices": [], "outlier_values_us": [], "sample_tags": []}
     med = float(statistics.median(samples))
     abs_devs = [abs(x - med) for x in samples]
     mad = float(statistics.median(abs_devs))

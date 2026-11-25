@@ -9,8 +9,14 @@ Use [`kern bench`](../docs/bench.md) for per-kernel measurements.
 
 | Tool | Contract |
 |---|---|
-| `mine_capture.py` | Analyze launch records, pointer lifetimes, and launch geometry. |
+| `mine_capture.py` | Analyze launch records, pointer lifetimes, cold load windows, and fail-closed `coverage_gaps`. |
 | `kern_manifest.py` | Pin captured modules by content and normalize manifest interfaces. |
+| `trace_audit.py` | Audit shell/unclaimed nanosecond balance, multi-rank peer skew, MAD spikes, and `PERTURBED > 10%`. |
+| `workload_envelope.py` | Quantify ragged batch context skew, bucket/page padding waste, and traffic drift alerts. |
+| `graph_summary.py` | Emit compact `< 2 KB` state-aware hotspot, fusion, slack/lane, and `kern test` failure cards. |
+| `apply_delta.py` | Apply and compose external transactional `delta.json` patches over normalized manifests. |
+| `extract_span.py` | Extract span frontier/live-out contracts and standalone harnesses for generator/kernel work. |
+| `ledger_confirm.py` | Maintain append-only JSONL experiment ledgers and regime-scoped combinatorial confirmations. |
 | `once.py`, `kernels-src/weight_prep.cu` | Build load programs for derived tables and weight transforms. |
 | `sampling.py`, `flashinfer-sampling/`, `kernels-src/sample_glue.cu` | Shared sampling chain and kernel sources: temperature, top-k, top-p, min-p, and seeded sampling. See `flashinfer-sampling/PROVENANCE.md` for the captured launch geometry and seed contract. |
 | `kernels/`, `../kernel_index/` | Import, check, and select content-addressed kernel variants; see [registry.md](../docs/registry.md). |

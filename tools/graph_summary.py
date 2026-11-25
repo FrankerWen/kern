@@ -127,14 +127,23 @@ def estimate_call_bytes(
 
 
 def _peer_target_set(manifest: dict[str, Any]) -> set[tuple[str, str]]:
+    """Collect local buffer/state names mapped by peer buffers (`of` as str or dict)."""
+    buffers = manifest.get("buffers", {})
+    states = manifest.get("states", {})
     targets: set[tuple[str, str]] = set()
-    for b in manifest.get("buffers", {}).values():
+    for b in buffers.values():
         if b.get("kind") == "peer":
-            of = b.get("of") or {}
-            if "buf" in of:
-                targets.add(("buf", of["buf"]))
-            if "state" in of:
-                targets.add(("state", of["state"]))
+            of = b.get("of")
+            if isinstance(of, str):
+                if of in buffers:
+                    targets.add(("buf", of))
+                if of in states:
+                    targets.add(("state", of))
+            elif isinstance(of, dict):
+                if "buf" in of:
+                    targets.add(("buf", of["buf"]))
+                if "state" in of:
+                    targets.add(("state", of["state"]))
     return targets
 
 

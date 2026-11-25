@@ -523,6 +523,15 @@ def export_candidate(delta: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def apply_delta_files(manifest: dict[str, Any], delta_paths: list[str | pathlib.Path]) -> dict[str, Any]:
+    """Post-normalize generator hook: deterministically replay declarative delta files."""
+    cur = manifest
+    for p in delta_paths:
+        delta = json.loads(pathlib.Path(p).read_text())
+        cur = apply_delta(cur, delta, strict_base=False)
+    return cur
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)

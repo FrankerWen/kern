@@ -14,35 +14,8 @@ import pathlib
 import sys
 from typing import Any
 
-from apply_delta import _call_touches
+from graph_summary import _peer_target_set, call_resources
 from kern_manifest import _order
-
-
-def _touches_rw(manifest: dict[str, Any], call: dict[str, Any]) -> dict[str, set[tuple[str, str]]]:
-    """Return read/write resource sets matching `apply_delta._call_touches`."""
-    reads: set[tuple[str, str]] = set()
-    writes: set[tuple[str, str]] = set()
-    op = manifest["ops"][call["op"]]
-    for arg, p_str in zip(call.get("args", []), op.get("params", [])):
-        parts = str(p_str).strip().split(None, 1)
-        d = parts[0] if len(parts) == 2 and parts[0] in ("in", "out", "inout") else "scalar"
-        res = None
-        if isinstance(arg, dict) and "buf" in arg:
-            res = ("buf", arg["buf"])
-        elif isinstance(arg, dict) and "state" in arg:
-            res = ("state", arg["state"])
-        if res is None:
-            continue
-        if d in ("in", "inout"):
-            reads.add(res)
-        if d in ("out", "inout"):
-            writes.add(res)
-    for res, w in _call_touches(manifest, call):
-        if res[0] == "scratch":
-            reads.add(res)
-            if w:
-                writes.add(res)
-    return {"reads": reads, "writes": writes}
 
 
 def extract_span_contract(
@@ -61,7 +34,8 @@ def extract_span_contract(
         raise ValueError(f"span [{start}..{end}) out of bounds for `{program_name}` ({len(calls)} calls)")
 
     buffers = manifest.get("buffers", {})
-    res_list = [_touches_rw(manifest, c) for c in calls]
+    peer_targets = _peer_target_set(manifest)
+    res_list = [call_resources(manifest, c, peer_targets) for c in calls]
 
     # Collect everything read after `end` in program order before an unconditional overwrite.
     live_after: set[tuple[str, str]] = set()
