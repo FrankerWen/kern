@@ -27,14 +27,40 @@ MIN_FORWARD_WINDOW = 50  # 小于这个 launch 数的窗口是 init/JIT 杂音�
 CEIL_DIV_CANDS = [2 ** i for i in range(1, 17)]
 
 
-def load(path):
+def load_with_events(path):
+    """Load kernel launch records alongside optional `module_loaded` markers."""
     recs = []
+    module_events = []
     with open(path) as f:
         for line in f:
-            recs.append(json.loads(line))
+            row = json.loads(line)
+            if row.get("event") == "module_loaded":
+                module_events.append(row)
+                continue
+            if "symbol" in row:
+                recs.append(row)
     if not recs or "t_ns" not in recs[0]:
         sys.exit("input has no t_ns timestamps; re-capture with the current capture.c")
+    return recs, module_events
+
+
+def load(path):
+    recs, _ = load_with_events(path)
     return recs
+
+
+def detect_cold_windows(windows, module_events, lead_ns=1_000_000):
+    """Return sorted indices of windows touched by JIT / lazy module loads."""
+    cold = []
+    mod_ts = [int(ev["t_ns"]) for ev in module_events]
+    for wi, w in enumerate(windows):
+        if not w:
+            continue
+        t_start = int(w[0]["t_ns"]) - lead_ns
+        t_end = int(w[-1]["t_ns"])
+        if any(t_start <= t <= t_end for t in mod_ts):
+            cold.append(wi)
+    return cold
 
 
 # ---------------------------------------------------------------- step 1: pass 切分
@@ -283,13 +309,56 @@ def classify_param(pi, samples):
         return {"kind": "ptr_sometimes", "with_pointer": len(ptr), "of": len(samples)}
     size = samples[0][1]["size"]
     vals = [(t, le_int(p["data"])) for t, p in samples]
-    host_like = any(v is not None and (v >> 40) == 0xFFFF for _, v in vals)
-    r = {"kind": "scalar", "size": size, "fit": fit(vals)}
+    has_tmap = any("tensormaps" in p for _, p in samples)
+    host_like = any(
+        v is not None and ((v >> 40) == 0xFFFF or 0x00007F0000000000 <= v <= 0x00007FFFFFFFFFFF)
+        for _, v in vals
+    )
+    r = {"kind": "scalar", "size": size, "has_tensormap": has_tmap, "fit": fit(vals)}
     if host_like:
         r["kind"] = "host_ptr_suspect"  # 0xffff... 开头：未归类 host 指针盲点
     if size == 4 and r.get("fit", {}) and r["fit"].get("form") == "const":
         r["as_f32"] = struct.unpack("<f", struct.pack("<I", r["fit"]["c"]))[0]
     return r
+
+
+def collect_coverage_gaps(analysis, unaligned):
+    """Fail-closed catalog of unparsed or underdetermined capture sites."""
+    gaps = []
+    seen = set()
+
+    def add(kind, sym, detail):
+        key = (kind, sym, detail)
+        if key not in seen:
+            seen.add(key)
+            gaps.append({"kind": kind, "symbol": sym, "detail": detail})
+
+    for sym in sorted(analysis):
+        for si, site in enumerate(analysis[sym]["sites"]):
+            params = site["params"]
+            if params is None:
+                add("EXTRA_BUFFER_NULL_PARAMS", sym, "packed extra buffer (use extern:cublaslt_* or DeepGEMM)")
+                continue
+            if params == "unknown-layout":
+                add("UNKNOWN_PARAM_LAYOUT", sym, "driver handle and abi cache lack param offsets")
+                continue
+            for ax in range(3):
+                gf = site["grid"][ax]
+                if gf is None or gf.get("form") == "underdetermined":
+                    add("UNDERDETERMINED_EXPR", sym, f"grid[{ax}] undetermined at site {si}")
+            if isinstance(params, list):
+                for pi, p in enumerate(params):
+                    if p.get("kind") == "host_ptr_suspect":
+                        add("UNRESOLVED_HOST_PTR", sym, f"param[{pi}] looks like host pointer")
+                    if p.get("size", 0) > 32 and not p.get("has_tensormap"):
+                        add("OPAQUE_PACKED_STRUCT", sym, f"param[{pi}] size={p['size']}B without TMA descriptor")
+                    pf = p.get("fit")
+                    if pf is None or pf.get("form") == "underdetermined":
+                        add("UNDERDETERMINED_EXPR", sym, f"param[{pi}] scalar expression underdetermined")
+
+    for sym, info in sorted(unaligned.items()):
+        add("UNALIGNED_CALL_COUNT", sym, f"counts={info['occurrence_counts']} across {info['forwards_present']} forwards")
+    return gaps
 
 
 # ---------------------------------------------------------------- 报告
@@ -398,16 +467,26 @@ def main():
                     help="报告所有符号（默认只报 vllm flat 核）")
     args = ap.parse_args()
 
-    recs = load(args.jsonl)
+    recs, module_events = load_with_events(args.jsonl)
     windows = slice_windows(recs, args.gap_ms)
+    cold_windows = detect_cold_windows(windows, module_events)
     core, n_per_window, forwards = slice_forwards(windows)
     ref, tokens, forwards, dropped = pick_tokens_reference(forwards)
     analysis, unaligned = analyze_sites(forwards, tokens)
+    gaps = collect_coverage_gaps(analysis, unaligned)
     report(core, n_per_window, forwards, tokens, ref, dropped, analysis,
            unaligned, only_vllm=not args.all_symbols)
+    if cold_windows:
+        print(f"== cold windows (module_loaded overlap): {cold_windows} ==")
+    if gaps:
+        print(f"== coverage_gaps ({len(gaps)}) ==")
+        for g in gaps[:12]:
+            print(f"  [{g['kind']}] {g['symbol'][:60]}: {g['detail']}")
     if args.json:
         with open(args.json, "w") as f:
             json.dump({"core": core, "tokens": tokens, "ref": ref,
+                       "cold_windows": cold_windows,
+                       "coverage_gaps": gaps,
                        "symbols": analysis, "unaligned": unaligned}, f, indent=1)
         print("\nfull analysis -> %s" % args.json)
 
