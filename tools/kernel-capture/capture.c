@@ -33,6 +33,7 @@
 // cuLaunchKernel_params / cuLaunchKernelEx_params come from
 // generated_cuda_meta.h, which cupti.h already includes transitively.
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <time.h>
@@ -53,6 +54,28 @@ static CUpti_SubscriberHandle g_subscriber;
 static char g_out_dir[4096];
 static FILE *g_launches;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_gate_file[4096];
+static int g_has_gate_file;
+static int g_start_paused;
+static int g_log_modules;
+
+// Optional steady-state launch gating controlled by KERNEL_CAPTURE_GATE_FILE
+// (1-byte control file where '1' records launches and anything else pauses).
+// Module loads and TMA descriptor encodes stay active regardless of gate state
+// so pre-loaded warmup modules still resolve once the gate opens.
+static int is_recording_active(void) {
+  if (!g_has_gate_file) {
+    return !g_start_paused;
+  }
+  int fd = open(g_gate_file, O_RDONLY);
+  if (fd < 0) {
+    return 0;
+  }
+  char c = '0';
+  ssize_t n = read(fd, &c, 1);
+  close(fd);
+  return n == 1 && c == '1';
+}
 
 // Bounded set of module ids already written, so a module loaded once but
 // launched from thousands of times is dumped a single time.
@@ -507,6 +530,14 @@ static void CUPTIAPI callback(void *userdata, CUpti_CallbackDomain domain,
       pthread_mutex_lock(&g_lock);
       write_cubin(module);
       cache_module_abi(module);
+      if (g_log_modules && g_launches) {
+        fprintf(g_launches,
+                "{\"t_ns\":%llu,\"event\":\"module_loaded\",\"module_id\":%u,"
+                "\"cubin_bytes\":%zu}\n",
+                (unsigned long long)now_ns(), module->moduleId,
+                module->cubinSize);
+        fflush(g_launches);
+      }
       pthread_mutex_unlock(&g_lock);
     }
     return;
@@ -534,12 +565,18 @@ static void CUPTIAPI callback(void *userdata, CUpti_CallbackDomain domain,
       record_tensormap(p);
     }
   } else if (cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel) {
+    if (!is_recording_active()) {
+      return;
+    }
     const cuLaunchKernel_params *p =
         (const cuLaunchKernel_params *)data->functionParams;
     record_launch(data->symbolName, p->f, p->gridDimX, p->gridDimY, p->gridDimZ,
                   p->blockDimX, p->blockDimY, p->blockDimZ, p->sharedMemBytes,
                   p->kernelParams);
   } else if (cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx) {
+    if (!is_recording_active()) {
+      return;
+    }
     const cuLaunchKernelEx_params *p =
         (const cuLaunchKernelEx_params *)data->functionParams;
     const CUlaunchConfig *cfg = p->config;
@@ -552,6 +589,16 @@ static void CUPTIAPI callback(void *userdata, CUpti_CallbackDomain domain,
 // The CUDA driver's injection entry point. Named exactly this; the driver
 // dlsym's it out of every library on CUDA_INJECTION64_PATH.
 int InitializeInjection(void) {
+  const char *gate = getenv("KERNEL_CAPTURE_GATE_FILE");
+  if (gate && *gate) {
+    snprintf(g_gate_file, sizeof(g_gate_file), "%s", gate);
+    g_has_gate_file = 1;
+  }
+  const char *paused = getenv("KERNEL_CAPTURE_START_PAUSED");
+  g_start_paused = (paused && *paused == '1') ? 1 : 0;
+  const char *log_mods = getenv("KERNEL_CAPTURE_LOG_MODULES");
+  g_log_modules = g_has_gate_file || (log_mods && *log_mods == '1');
+
   const char *dir = getenv("KERNEL_CAPTURE_DIR");
   char base_dir[4096];
   snprintf(base_dir, sizeof(base_dir), "%s",
